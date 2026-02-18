@@ -56,9 +56,9 @@ class EncoderInferenceState:
 
         positions = torch.arange(
             config.encoder_config.max_position_embeddings, dtype=torch.float32, device=device
-        ).unsqueeze(0)
-        padding_mask = (cond_src.squeeze(1) != 0).to(device).repeat_interleave(2, dim=0)
-        attn_mask = create_attn_mask(padding_mask, padding_mask, device, is_causal=False)
+        ).unsqueeze(0)  # [1, 1024]
+        padding_mask = (cond_src.squeeze(1) != 0).to(device).repeat_interleave(2, dim=0)  # [2, 1024]
+        attn_mask = create_attn_mask(padding_mask, padding_mask, device, is_causal=False)  # [2, 1, 1024, 1024]
 
         return cls(
             max_seq_len=config.encoder_config.max_position_embeddings,
@@ -135,27 +135,34 @@ class DecoderInferenceState:
         cls,
         config: DiaConfig,
         enc_state: EncoderInferenceState,
-        enc_out: torch.Tensor,
+        enc_out: torch.Tensor,  # [2, 1024, 1024]
         dec_cross_attn_cache: list[KVCache],
         compute_dtype: torch.dtype,
         max_generation_length: Optional[int] = None,
     ) -> "DecoderInferenceState":
         """Creates DecoderInferenceParams from DiaConfig and a device."""
         device = enc_out.device
-        max_audio_len = max_generation_length or config.decoder_config.max_position_embeddings
+        max_audio_len = max_generation_length or config.decoder_config.max_position_embeddings  # 3072
         batch_size = enc_out.shape[0] // 2
 
-        dec_positions = torch.full((2 * batch_size, 1), fill_value=0, dtype=torch.int32, device=device)
-        causal_mask = torch.tril(torch.ones(max_audio_len, max_audio_len, dtype=torch.bool, device=device))
-        dec_mask = torch.ones((2 * batch_size, 1), dtype=torch.bool, device=device)
-        cross_attn_mask = create_attn_mask(dec_mask, enc_state.padding_mask, device, is_causal=False)
+        dec_positions = torch.full((2 * batch_size, 1), fill_value=0, dtype=torch.int32, device=device)  # [2, 1]
+        causal_mask = torch.tril(
+            torch.ones(max_audio_len, max_audio_len, dtype=torch.bool, device=device)
+        )  # [3072, 3072]
+        dec_mask = torch.ones((2 * batch_size, 1), dtype=torch.bool, device=device)  # [2, 1]
+        cross_attn_mask = create_attn_mask(
+            dec_mask,  # [2, 1]
+            enc_state.padding_mask,  # [2, 1024]
+            device,
+            is_causal=False,
+        )  # [2, 1, 1, 1024]
 
         self_attn_cache = [
             KVCache(
                 batch_size,
-                config.decoder_config.num_key_value_heads,
-                max_audio_len,
-                config.decoder_config.head_dim,
+                config.decoder_config.num_key_value_heads,  # 4
+                max_audio_len,  # 3072
+                config.decoder_config.head_dim,  # 128
                 compute_dtype,
                 device,
             )
@@ -187,7 +194,7 @@ class DecoderOutput:
 
     @classmethod
     def new(cls, batch_size: int, config: DiaConfig, device: torch.device) -> "DecoderOutput":
-        max_audio_len = config.decoder_config.max_position_embeddings
+        max_audio_len = config.decoder_config.max_position_embeddings  # 3072
         return cls(
             generated_tokens=torch.full(
                 (batch_size, max_audio_len, config.decoder_config.num_channels),

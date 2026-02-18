@@ -249,7 +249,7 @@ class Dia:
         Returns:
             A tensor containing the encoded byte token IDs.
         """
-        max_len = self.config.encoder_config.max_position_embeddings
+        max_len = self.config.encoder_config.max_position_embeddings  # 3072
 
         byte_text = text.encode("utf-8")
         # Replace special tokens with their byte values if needed by the specific tokenizer/config
@@ -279,7 +279,10 @@ class Dia:
             src_tokens[i, 0, :current_len] = text_tokens[i]
         return src_tokens
 
-    def _prepare_audio_prompt(self, audio_prompts: list[torch.Tensor | None]) -> tuple[torch.Tensor, list[int]]:
+    def _prepare_audio_prompt(
+        self,
+        audio_prompts: list[torch.Tensor | None],  # list[None, [T, 9]]
+    ) -> tuple[torch.Tensor, list[int]]:
         """Prepares the audio prompt tensor for the decoder.
 
         Handles padding, adds the beginning-of-sequence (BOS) token, applies the
@@ -297,10 +300,10 @@ class Dia:
                 - prefill_steps (list[int]): A list containing the number of valid
                   tokens (including BOS) for each prompt in the batch.
         """
-        num_channels = self.config.decoder_config.num_channels
+        num_channels = self.config.decoder_config.num_channels  # 9
         audio_bos_value = self.config.bos_token_id
         delay_pattern = self.config.delay_pattern
-        max_delay_pattern = max(delay_pattern)
+        max_delay_pattern = max(delay_pattern)  # 15
         batch_size = len(audio_prompts)
 
         max_len = max(p.shape[0] if p is not None else 0 for p in audio_prompts) + max_delay_pattern
@@ -311,7 +314,7 @@ class Dia:
             fill_value=-1,
             dtype=torch.int,
             device=self.device,
-        )
+        )  # [B, T_max_padded, 9]
 
         prefill[:, 0, :] = audio_bos_value
 
@@ -329,21 +332,21 @@ class Dia:
             T=max_len,
             C=num_channels,
             delay_pattern=delay_pattern,
-        )
+        )  # [1, T, 9], [1*T*9, 3]
 
         delayed_batch = apply_audio_delay(
             audio_BxTxC=prefill,
             pad_value=-1,
             bos_value=audio_bos_value,
             precomp=delay_precomp,
-        )
+        )  # [1, T, 9]
 
         return delayed_batch, prefill_steps
 
     def _prepare_generation(
         self,
-        text: torch.Tensor,
-        audio_prompts: list[torch.Tensor | None],
+        text: torch.Tensor,  # [1, 1, 1024]
+        audio_prompts: list[torch.Tensor | None],  # [T, 9]
         max_tokens: int | None = None,
         attn_fn: Callable = F.scaled_dot_product_attention,
     ):
@@ -366,13 +369,13 @@ class Dia:
         """
         batch_size = text.shape[0]
 
-        enc_input_uncond = torch.zeros_like(text)
-        enc_input_cond = text
-        stacked_inputs = torch.stack([enc_input_uncond, enc_input_cond], dim=1)
-        enc_input = stacked_inputs.view(2 * batch_size, -1)
+        enc_input_uncond = torch.zeros_like(text)  # [1, 1, 1024]
+        enc_input_cond = text  # [1, 1, 1024]
+        stacked_inputs = torch.stack([enc_input_uncond, enc_input_cond], dim=1)  # [1, 2, 1024]
+        enc_input = stacked_inputs.view(2 * batch_size, -1)  # [2, 1024]
 
         enc_state = EncoderInferenceState.new(self.config, enc_input_cond)
-        encoder_out = self.model.encoder(enc_input, enc_state)
+        encoder_out = self.model.encoder(enc_input, enc_state)  # [2, 1024, 1024]
 
         dec_cross_attn_cache = self.model.decoder.precompute_cross_attn_cache(encoder_out)
         dec_state = DecoderInferenceState.new(
@@ -383,15 +386,15 @@ class Dia:
             self.compute_dtype,
             max_generation_length=max_tokens,
         )
-        prefill, prefill_steps = self._prepare_audio_prompt(audio_prompts)
+        prefill, prefill_steps = self._prepare_audio_prompt(audio_prompts)  # [1, T, 9], [1]
 
         dec_output = DecoderOutput.new(batch_size, self.config, self.device)
         dec_output.prefill(prefill, prefill_steps)
 
-        dec_step = min(prefill_steps) - 1
+        dec_step = min(prefill_steps) - 1  # T - 15
         if dec_step > 0:
             dec_state.prepare_step(0, dec_step)
-            tokens_BxTxC = dec_output.get_tokens_at(0, dec_step).repeat_interleave(2, dim=0)
+            tokens_BxTxC = dec_output.get_tokens_at(0, dec_step).repeat_interleave(2, dim=0)  # [2, T, 9]
             self.model.decoder.forward(tokens_BxTxC, dec_state)
 
         return dec_state, dec_output
@@ -430,18 +433,20 @@ class Dia:
         B = tokens_Bx1xC.shape[0] // 2
 
         audio_eos_value = self.config.eos_token_id
-        logits_Bx1xCxV = self.model.decoder.decode_step(tokens_Bx1xC, dec_state, current_idx)
+        logits_Bx1xCxV = self.model.decoder.decode_step(tokens_Bx1xC, dec_state, current_idx)  # [2, 1, 9, 1028]
 
-        logits_last_2BxCxV = logits_Bx1xCxV[:, -1]
-        logits_last_Bx2xCxV = logits_last_2BxCxV.view(B, 2, *logits_last_2BxCxV.shape[1:])
+        logits_last_2BxCxV = logits_Bx1xCxV[:, -1]  # [2, 9, 1028]
+        logits_last_Bx2xCxV = logits_last_2BxCxV.view(B, 2, *logits_last_2BxCxV.shape[1:])  # [1, 2, 9, 1028]
 
-        uncond_logits_BxCxV = logits_last_Bx2xCxV[:, 0, :, :]  # Shape [B, C, V]
-        cond_logits_BxCxV = logits_last_Bx2xCxV[:, 1, :, :]  # Shape [B, C, V]
-        logits_BxCxV = cond_logits_BxCxV + cfg_scale * (cond_logits_BxCxV - uncond_logits_BxCxV)
+        uncond_logits_BxCxV = logits_last_Bx2xCxV[:, 0, :, :]  # [1, 9, 1028]
+        cond_logits_BxCxV = logits_last_Bx2xCxV[:, 1, :, :]  # [1, 9, 1028]
+        logits_BxCxV = cond_logits_BxCxV + cfg_scale * (cond_logits_BxCxV - uncond_logits_BxCxV)  # [1, 9, 1028]
 
         _, top_k_indices_BxCxk = torch.topk(logits_BxCxV, k=top_k, dim=-1)
         mask_BxCxV = torch.ones_like(logits_BxCxV, dtype=torch.bool)
         mask_BxCxV = mask_BxCxV.scatter(dim=-1, index=top_k_indices_BxCxk, value=False)
+
+        # TODO: this is wrong. it should logits_BxCxV.masked_fill(mask_BxCxV, -torch.inf)
         logits_BxCxV = cond_logits_BxCxV.masked_fill(mask_BxCxV, -torch.inf)
 
         logits_BxCxV[:, :, audio_eos_value + 1 :] = torch.full_like(
@@ -463,7 +468,7 @@ class Dia:
             audio_eos_value=audio_eos_value,
         )
 
-        pred_BxC = pred_BC.view(B, self.config.decoder_config.num_channels)
+        pred_BxC = pred_BC.view(B, self.config.decoder_config.num_channels)  # [1, 9]
         return pred_BxC
 
     def _generate_output(self, generated_codes: torch.Tensor, lengths_Bx: torch.Tensor) -> list[np.ndarray]:
@@ -497,14 +502,14 @@ class Dia:
             T=seq_length,
             C=num_channels,
             delay_pattern=delay_pattern,
-        )
+        )  # [1, T, 9], [1*T*9, 3]
 
         codebook = revert_audio_delay(
             audio_BxTxC=generated_codes,
             pad_value=audio_pad_value,
             precomp=revert_precomp,
             T=seq_length,
-        )[:, :-max_delay_pattern, :]
+        )[:, :-max_delay_pattern, :]  # [1, T-15, 9]
 
         min_valid_index = 0
         max_valid_index = 1023
@@ -529,11 +534,11 @@ class Dia:
         """
         Encodes the given audio waveform into a tensor of DAC codebook indices
         """
-        audio = audio.unsqueeze(0)
-        audio_data = self.dac_model.preprocess(audio, DEFAULT_SAMPLE_RATE)
-        _, encoded_frame, _, _, _ = self.dac_model.encode(audio_data)
+        audio = audio.unsqueeze(0)  # [1, 1, T]
+        audio_data = self.dac_model.preprocess(audio, DEFAULT_SAMPLE_RATE)  # [1, 1, T]
+        _, encoded_frame, _, _, _ = self.dac_model.encode(audio_data)  # [1, 9, T]
         encoded_frame: torch.Tensor
-        return encoded_frame.squeeze(0).transpose(0, 1)
+        return encoded_frame.squeeze(0).transpose(0, 1)  # [T, 9]
 
     @torch.no_grad()
     @torch.inference_mode()
@@ -574,7 +579,7 @@ class Dia:
         # Convert to mono if stereo
         if audio.shape[0] > 1:
             audio = torch.mean(audio, dim=0, keepdim=True)  # Average channels to get mono
-        return self._encode(audio.to(self.device))
+        return self._encode(audio.to(self.device))  # [T, 9]
 
     def save_audio(self, path: str, audio: np.ndarray):
         """Saves the generated audio waveform to a file.
@@ -640,8 +645,8 @@ class Dia:
         audio_eos_value = self.config.eos_token_id
         audio_pad_value = self.config.pad_token_id
         delay_pattern = self.config.delay_pattern
-        max_delay_pattern = max(delay_pattern)
-        delay_pattern_Cx = torch.tensor(delay_pattern, device=self.device, dtype=torch.long)
+        max_delay_pattern = max(delay_pattern)  # 15
+        delay_pattern_Cx = torch.tensor(delay_pattern, device=self.device, dtype=torch.long)  # [9]
         self.model.eval()
 
         if audio_prompt_path:
@@ -662,7 +667,9 @@ class Dia:
         if isinstance(audio_prompt, list):
             audio_prompt = [self.load_audio(p) if isinstance(p, str) else p for p in audio_prompt]
         elif isinstance(audio_prompt, str):
-            audio_prompt = [self.load_audio(audio_prompt)]
+            audio_prompt = [
+                self.load_audio(audio_prompt)  # [T, 9]
+            ]
         elif isinstance(audio_prompt, torch.Tensor):
             audio_prompt = [audio_prompt]
         elif audio_prompt is None:
@@ -673,8 +680,10 @@ class Dia:
         if isinstance(text, list):
             text = [self._encode_text(t) for t in text]
         else:
-            text = [self._encode_text(text)]
-        text = self._pad_text_input(text)
+            text = [
+                self._encode_text(text)  # [L]
+            ]
+        text = self._pad_text_input(text)  # [1, 1, 1024]
 
         dec_state, dec_output = self._prepare_generation(text, audio_prompt, max_tokens=max_tokens)
         dec_step = min(dec_output.prefill_steps) - 1
@@ -710,7 +719,7 @@ class Dia:
                 top_p,
                 cfg_filter_top_k,
                 current_idx,
-            )
+            )  # [1, 9]
 
             current_idx += 1
 

@@ -8,23 +8,23 @@ def build_delay_indices(B: int, T: int, C: int, delay_pattern: tp.List[int]) -> 
     Precompute (t_idx_BxTxC, indices_BTCx3) so that out[t, c] = in[t - delay[c], c].
     Negative t_idx => BOS; t_idx >= T => PAD.
     """
-    delay_arr = torch.tensor(delay_pattern, dtype=torch.int32)
+    delay_arr = torch.tensor(delay_pattern, dtype=torch.int32)  # [9]
 
     t_idx_BxT = torch.broadcast_to(
         torch.arange(T, dtype=torch.int32)[None, :],
         [B, T],
-    )
-    t_idx_BxTx1 = t_idx_BxT[..., None]
-    t_idx_BxTxC = t_idx_BxTx1 - delay_arr.view(1, 1, C)
+    )  # [B, T]
+    t_idx_BxTx1 = t_idx_BxT[..., None]  # [B, T, 1]
+    t_idx_BxTxC = t_idx_BxTx1 - delay_arr.view(1, 1, C)  # [B, T, 9]
 
     b_idx_BxTxC = torch.broadcast_to(
         torch.arange(B, dtype=torch.int32).view(B, 1, 1),
         [B, T, C],
-    )
+    )  # [B, T, 9]
     c_idx_BxTxC = torch.broadcast_to(
         torch.arange(C, dtype=torch.int32).view(1, 1, C),
         [B, T, C],
-    )
+    )  # [B, T, 9]
 
     # We must clamp time indices to [0..T-1] so gather_nd equivalent won't fail
     t_clamped_BxTxC = torch.clamp(t_idx_BxTxC, 0, T - 1)
@@ -36,16 +36,16 @@ def build_delay_indices(B: int, T: int, C: int, delay_pattern: tp.List[int]) -> 
             c_idx_BxTxC.reshape(-1),
         ],
         dim=1,
-    ).long()  # Ensure indices are long type for indexing
+    ).long()  # Ensure indices are long type for indexing # [B*T*9, 3]
 
     return t_idx_BxTxC, indices_BTCx3
 
 
 def apply_audio_delay(
-    audio_BxTxC: torch.Tensor,
-    pad_value: int,
-    bos_value: int,
-    precomp: tp.Tuple[torch.Tensor, torch.Tensor],
+    audio_BxTxC: torch.Tensor,  # [B, T, 9]
+    pad_value: int,  # -1
+    bos_value: int,  # 0
+    precomp: tp.Tuple[torch.Tensor, torch.Tensor],  # [B, T, 9], [B*T*9, 3]
 ) -> torch.Tensor:
     """
     Applies the delay pattern to batched audio tokens using precomputed indices,
@@ -61,18 +61,18 @@ def apply_audio_delay(
         result_BxTxC: [B, T, C] delayed audio tokens
     """
     device = audio_BxTxC.device  # Get device from input tensor
-    t_idx_BxTxC, indices_BTCx3 = precomp
+    t_idx_BxTxC, indices_BTCx3 = precomp  # [B, T, 9], [B*T*9, 3]
     t_idx_BxTxC = t_idx_BxTxC.to(device)  # Move precomputed indices to device
     indices_BTCx3 = indices_BTCx3.to(device)
 
     # Equivalent of tf.gather_nd using advanced indexing
     # Ensure indices are long type if not already (build_delay_indices should handle this)
-    gathered_flat = audio_BxTxC[indices_BTCx3[:, 0], indices_BTCx3[:, 1], indices_BTCx3[:, 2]]
-    gathered_BxTxC = gathered_flat.view(audio_BxTxC.shape)
+    gathered_flat = audio_BxTxC[indices_BTCx3[:, 0], indices_BTCx3[:, 1], indices_BTCx3[:, 2]]  # [B*T*C]
+    gathered_BxTxC = gathered_flat.view(audio_BxTxC.shape)  # [B, T, C]
 
     # Create masks on the correct device
-    mask_bos = t_idx_BxTxC < 0  # => place bos_value
-    mask_pad = t_idx_BxTxC >= audio_BxTxC.shape[1]  # => place pad_value
+    mask_bos = t_idx_BxTxC < 0  # => place bos_value # [B, T, C]
+    mask_pad = t_idx_BxTxC >= audio_BxTxC.shape[1]  # => place pad_value # [B, T, C]
 
     # Create scalar tensors on the correct device
     bos_tensor = torch.tensor(bos_value, dtype=audio_BxTxC.dtype, device=device)

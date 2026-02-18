@@ -195,13 +195,13 @@ class CrossAttention(nn.Module):
     def __init__(
         self,
         config: EncoderConfig | DecoderConfig,
-        q_embed_dim: int,
-        kv_embed_dim: int,
-        num_query_heads: int,
-        num_kv_heads: int,
-        head_dim: int,
+        q_embed_dim: int,  # 1024
+        kv_embed_dim: int,  # 1024
+        num_query_heads: int,  # 16
+        num_kv_heads: int,  # 16
+        head_dim: int,  # 128
         compute_dtype: torch.dtype,
-        out_embed_dim: int | None = None,
+        out_embed_dim: int | None = None,  # 1024
     ):
         super().__init__()
         self.num_query_heads = num_query_heads
@@ -614,12 +614,12 @@ class Encoder(nn.Module):
         x_ids: torch.Tensor,
         state: EncoderInferenceState,
     ) -> torch.Tensor:
-        x = self.embedding(x_ids)
+        x = self.embedding(x_ids)  # [2, 1024, 1024]
 
         for layer in self.layers:
-            x = layer(x, state)
+            x = layer(x, state)  # [2, 1024, 1024]
 
-        x = self.norm(x).to(self.compute_dtype)
+        x = self.norm(x).to(self.compute_dtype)  # [2, 1024, 1024]
         return x
 
 
@@ -666,13 +666,13 @@ class DecoderLayer(nn.Module):
         # Cross-Attention (MHA)
         self.cross_attention = CrossAttention(
             dec_config,
-            q_embed_dim=dec_embed_dim,
-            kv_embed_dim=enc_embed_dim,  # Note kv_embed_dim
-            num_query_heads=dec_config.cross_num_attention_heads,
-            num_kv_heads=dec_config.cross_num_key_value_heads,
-            head_dim=dec_config.cross_head_dim,
+            q_embed_dim=dec_embed_dim,  # 1024
+            kv_embed_dim=enc_embed_dim,  # Note kv_embed_dim # 1024
+            num_query_heads=dec_config.cross_num_attention_heads,  # 16
+            num_kv_heads=dec_config.cross_num_key_value_heads,  # 16
+            head_dim=dec_config.cross_head_dim,  # 128
             compute_dtype=compute_dtype,
-            out_embed_dim=dec_embed_dim,
+            out_embed_dim=dec_embed_dim,  # 1024
         )
         # MLP
         self.mlp = MlpBlock(
@@ -683,7 +683,7 @@ class DecoderLayer(nn.Module):
 
     def forward(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor,  # [2, T, 2048]
         state: DecoderInferenceState,
         self_attn_cache: KVCache | None = None,
         cross_attn_cache: KVCache | None = None,
@@ -693,7 +693,7 @@ class DecoderLayer(nn.Module):
         residual = x
         x_norm = self.pre_sa_norm(x).to(self.compute_dtype)
 
-        self_attn_mask = state.casual_attn_mask[None, None, current_idx]
+        self_attn_mask = state.casual_attn_mask[None, None, current_idx]  # [1, 1, 3072]
 
         sa_out = self.self_attention(
             X=x_norm,  # (2, 1, D)
@@ -771,11 +771,11 @@ class Decoder(nn.Module):
 
         for layer in self.layers:
             cross_attn_module = layer.cross_attention
-            k_proj = cross_attn_module.k_proj(enc_out)
-            v_proj = cross_attn_module.v_proj(enc_out)
+            k_proj = cross_attn_module.k_proj(enc_out)  # [2, 1024, 16, 128]
+            v_proj = cross_attn_module.v_proj(enc_out)  # [2, 1024, 16, 128]
 
-            k = k_proj.transpose(1, 2)
-            v = v_proj.transpose(1, 2)
+            k = k_proj.transpose(1, 2)  # [2, 16, 1024, 128]
+            v = v_proj.transpose(1, 2)  # [2, 16, 1024, 128]
 
             per_layer_kv_cache.append(KVCache.from_kv(k, v))
 
@@ -844,9 +844,9 @@ class Decoder(nn.Module):
         # Embeddings
         x = None
         for i in range(self.num_channels):
-            channel_tokens = tgt_ids_BxTxC[..., i]
-            channel_embed = self.embeddings[i](channel_tokens)
-            x = channel_embed if x is None else x + channel_embed
+            channel_tokens = tgt_ids_BxTxC[..., i]  # [2, T]
+            channel_embed = self.embeddings[i](channel_tokens)  # [2, T, 2048]
+            x = channel_embed if x is None else x + channel_embed  # [2, T, 2048]
 
         for i, layer in enumerate(self.layers):
             self_cache = state.self_attn_cache[i]
@@ -857,11 +857,11 @@ class Decoder(nn.Module):
                 self_attn_cache=self_cache,
                 cross_attn_cache=cross_cache,
                 prefill=True,
-            )
+            )  # [2, T, 2048]
 
         # Final Norm
-        x = self.norm(x)
-        logits_BxTxCxV = self.logits_dense(x)
+        x = self.norm(x)  # [2, T, 2048]
+        logits_BxTxCxV = self.logits_dense(x)  # [2, T, 9, 1028]
 
         return logits_BxTxCxV.to(torch.float32)
 
